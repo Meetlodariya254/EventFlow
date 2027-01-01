@@ -16,7 +16,7 @@
   "dependencies": {
     "firebase-admin": "^14.5.1",
     "firebase-functions": "^7.4.0",
-    "twilio": "^6.3.1"
+    "twilio": "^6.4.1"
   },
   "overrides": {
     "brace-expansion": "^2.1.2",
