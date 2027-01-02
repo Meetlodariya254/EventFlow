@@ -1,0 +1,243 @@
+# EventFlow Node.js 22 Cloud Functions & Node.js 24 Rules/Frontend Compatibility CI
+#
+# Runtime separation (mandatory):
+# - Job A (`node22-functions`): verifies Cloud Functions v2, firebase-admin v14,
+#   OAuth core, Agent API (demo-eventflow Firestore Emulator), and Functions
+#   regression suites strictly under Node.js 22.
+# - Job B (`node24-rules-frontend`): verifies @firebase/rules-unit-testing@6.0.0
+#   (which requires Node.js >=24.12.0 alongside firebase@13.1.0), frontend helpers,
+#   ESLint, and Vite production build strictly under Node.js 24.
+#
+# Test-only workflow: no secrets, no deployment jobs, and no access to production.
+
+name: EventFlow Node.js 22 Compatibility CI
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - feature/agensi-agent-integration
+  pull_request:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  node22-functions:
+    name: Cloud Functions Compatibility (Node.js 22)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: functions/package-lock.json
+
+      - name: Verify Node.js 22 runtime identity
+        shell: bash
+        run: |
+          set -euo pipefail
+          node --version
+          node -e "const major = Number(process.versions.node.split('.')[0]); console.log({ version: process.version, node: process.versions.node, platform: process.platform, arch: process.arch }); if (major !== 22) { console.error('Expected Node.js 22, got ' + process.version); process.exit(1); }"
+
+      - name: Setup Temurin Java 21 (Firestore Emulator)
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Verify Java runtime
+        shell: bash
+        run: java -version
+
+      - name: Install Functions dependencies from lockfile
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm ci --prefix functions
+          node -e "const fs = require('node:fs'); for (const name of ['firebase-admin', 'firebase-functions', 'twilio']) { const pkg = JSON.parse(fs.readFileSync('functions/node_modules/' + name + '/package.json', 'utf8')); console.log(name + ': ' + pkg.version + ' | engines.node=' + JSON.stringify(pkg.engines && pkg.engines.node)); }"
+
+      - name: Install pinned Firebase CLI (runner-only)
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm install --global firebase-tools@15.19.1
+          firebase --version
+          node -e "const major = Number(process.versions.node.split('.')[0]); if (major !== 22) process.exit(1);"
+
+      - name: Verify complete Functions module load and 8 exports (Admin SDK v14)
+        shell: bash
+        run: |
+          set -euo pipefail
+          node -e "
+            const path = require('node:path');
+            const fnDir = path.resolve('functions');
+            const { getApps, getApp } = require(require.resolve('firebase-admin/app', { paths: [fnDir] }));
+            const { getFirestore } = require(require.resolve('firebase-admin/firestore', { paths: [fnDir] }));
+            const { getAuth } = require(require.resolve('firebase-admin/auth', { paths: [fnDir] }));
+            const fn = require('./functions/index.js');
+            const expected = [
+              'checkAndSendReminders',
+              'sendWhatsAppReminder',
+              'greenApiWebhook',
+              'checkAndSendVoiceCalls',
+              'setWhatsAppConfig',
+              'getWhatsAppConfigStatus',
+              'clearWhatsAppConfig',
+              'agentApi',
+            ];
+            const actual = Object.keys(fn).sort();
+            const apps = getApps();
+            if (apps.length !== 1 || apps[0].name !== '[DEFAULT]') {
+              throw new Error('Expected exactly 1 [DEFAULT] Admin app, got ' + apps.length);
+            }
+            if (getFirestore(getApp()) !== getFirestore()) {
+              throw new Error('Firestore default instance mismatch');
+            }
+            if (getAuth(getApp()) !== getAuth()) {
+              throw new Error('Auth default instance mismatch');
+            }
+            if (actual.length !== expected.length) {
+              throw new Error('Expected ' + expected.length + ' exports, got ' + actual.length + ': ' + actual.join(', '));
+            }
+            for (const name of expected) {
+              if (typeof fn[name] !== 'function') {
+                throw new Error('Missing or non-function export: ' + name);
+              }
+              const region = fn[name].__endpoint && fn[name].__endpoint.region;
+              if (!Array.isArray(region) || !region.includes('asia-south1')) {
+                throw new Error('Export ' + name + ' missing asia-south1 region: ' + JSON.stringify(region));
+              }
+              console.log('Verified export:', name, region);
+            }
+            console.log('Module load OK under', process.version, '| apps:', apps.length, '| exports:', actual.length);
+          "
+
+      - name: Run OAuth core tests (Node.js 22)
+        shell: bash
+        run: |
+          set -euo pipefail
+          node --test functions/test/oauth.test.js | tee /tmp/oauth-test.log
+
+      - name: Run Agent API Firestore Emulator tests (demo-eventflow, Node.js 22)
+        shell: bash
+        run: |
+          set -euo pipefail
+          firebase --config firebase.json emulators:exec --only firestore --project demo-eventflow "node -e \"const major = Number(process.versions.node.split('.')[0]); console.log('Inner emulator test runtime:', process.version); if (major !== 22) { console.error('Expected Node.js 22 inside emulator'); process.exit(1); }\" && node --test functions/test/agentApi.test.js" | tee /tmp/agent-api-test.log
+
+      - name: Run existing Functions regression tests (Node.js 22)
+        shell: bash
+        run: |
+          set -euo pipefail
+          node -e "const major = Number(process.versions.node.split('.')[0]); console.log('Regression runtime:', process.version); if (major !== 22) process.exit(1);"
+          node --test functions/test/legacyApiRoutes.test.js functions/test/twiml.test.js functions/test/whatsappConfig.test.js functions/test/credentialsAndRedaction.test.js functions/test/greenApiWebhookSecurity.test.js | tee /tmp/functions-regression.log
+
+      - name: Write Node.js 22 job summary
+        shell: bash
+        run: |
+          set -euo pipefail
+          NODE_VER="$(node --version)"
+          ADMIN_VER="$(node -p "require('./functions/node_modules/firebase-admin/package.json').version")"
+          FUNCS_VER="$(node -p "require('./functions/node_modules/firebase-functions/package.json').version")"
+          {
+            echo "## Node.js 22 Cloud Functions Compatibility"
+            echo "- Runtime: \`${NODE_VER}\`"
+            echo "- firebase-admin: \`${ADMIN_VER}\`"
+            echo "- firebase-functions: \`${FUNCS_VER}\`"
+            echo "- Module load & exports: **8/8 verified** (\`asia-south1\`, single \`[DEFAULT]\` app)"
+            echo "- OAuth core: $( (grep -E '^[ℹ#] (tests|pass|fail)' /tmp/oauth-test.log || true) | tr '\n' ' ' )"
+            echo "- Agent API Emulator (\`demo-eventflow\`): $( (grep -E '^[ℹ#] (tests|pass|fail)' /tmp/agent-api-test.log || true) | tr '\n' ' ' )"
+            echo "- Functions regression: $( (grep -E '^[ℹ#] (tests|pass|fail)' /tmp/functions-regression.log || true) | tr '\n' ' ' )"
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+  node24-rules-frontend:
+    name: Firestore Rules & Frontend Baseline (Node.js 24)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: 'npm'
+          cache-dependency-path: package-lock.json
+
+      - name: Verify Node.js >= 24.12.0 runtime identity
+        shell: bash
+        run: |
+          set -euo pipefail
+          node --version
+          node -e "const [major, minor] = process.versions.node.split('.').map(Number); console.log({ version: process.version, platform: process.platform, arch: process.arch }); if (major !== 24 || minor < 12) { console.error('Expected Node.js 24 (>=24.12.0), got ' + process.version); process.exit(1); }"
+
+      - name: Setup Temurin Java 21 (Firestore Emulator)
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Verify Java runtime
+        shell: bash
+        run: java -version
+
+      - name: Install root dependencies from lockfile
+        shell: bash
+        run: npm ci
+
+      - name: Install pinned Firebase CLI (runner-only)
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm install --global firebase-tools@15.19.1
+          firebase --version
+
+      - name: Run Firestore Security Rules Emulator tests (demo-eventflow, Node.js 24)
+        shell: bash
+        run: |
+          set -euo pipefail
+          firebase --config firebase.json emulators:exec --only firestore --project demo-eventflow "node -e \"const [major, minor] = process.versions.node.split('.').map(Number); console.log('Inner emulator test runtime:', process.version); if (major !== 24 || minor < 12) { console.error('Expected Node.js >=24.12.0 inside emulator'); process.exit(1); }\" && node --test functions/test/firestore.rules.test.js" | tee /tmp/rules-test.log
+
+      - name: Run frontend OAuth helper tests (Node.js 24)
+        shell: bash
+        run: |
+          set -euo pipefail
+          node --test src/utils/agentOAuth.test.js | tee /tmp/frontend-oauth-test.log
+
+      - name: Run password reset helper tests (Node.js 24)
+        shell: bash
+        run: |
+          set -euo pipefail
+          node --test src/utils/passwordReset.test.js | tee /tmp/password-reset-test.log
+
+      - name: Run ESLint
+        shell: bash
+        run: npm run lint
+
+      - name: Run Vite production build
+        shell: bash
+        run: npm run build
+
+      - name: Write Node.js 24 job summary
+        shell: bash
+        run: |
+          set -euo pipefail
+          NODE_VER="$(node --version)"
+          {
+            echo "## Node.js 24 Firestore Rules & Frontend Baseline"
+            echo "- Runtime: \`${NODE_VER}\`"
+            echo "- Firestore Rules Emulator (\`demo-eventflow\`): $( (grep -E '^[ℹ#] (tests|pass|fail)' /tmp/rules-test.log || true) | tr '\n' ' ' )"
+            echo "- Frontend OAuth helper: $( (grep -E '^[ℹ#] (tests|pass|fail)' /tmp/frontend-oauth-test.log || true) | tr '\n' ' ' )"
+            echo "- Password reset helper: $( (grep -E '^[ℹ#] (tests|pass|fail)' /tmp/password-reset-test.log || true) | tr '\n' ' ' )"
+            echo "- ESLint & Vite build: **PASS**"
+          } >> "${GITHUB_STEP_SUMMARY}"
