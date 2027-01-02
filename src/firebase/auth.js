@@ -14,6 +14,7 @@ import {
 } from 'firebase/auth';
 import { doc, setDoc, getDoc } from 'firebase/firestore';
 import { auth, db } from './config';
+import { requestPasswordReset, performPasswordReset } from '../utils/passwordReset';
 
 // ── Sign Up ──────────────────────────────────────────────────────────────────
 export const signUp = async (email, password, displayName) => {
@@ -72,14 +73,26 @@ export const onAuthChange = (callback) => {
         };
         await setDoc(userRef, profileData, { merge: true });
       }
+      // Never expose provider credentials in global React auth state.
+      const safeProfileData = { ...profileData };
+      delete safeProfileData.greenApiInstanceId;
+      delete safeProfileData.greenApiToken;
       callback({
         uid: firebaseUser.uid,
         email: firebaseUser.email,
-        displayName: firebaseUser.displayName || profileData.displayName || '',
-        mobileNumber: profileData.mobileNumber || '',
-        ...profileData,
+        displayName: firebaseUser.displayName || safeProfileData.displayName || '',
+        mobileNumber: safeProfileData.mobileNumber || '',
+        ...safeProfileData,
       });
-    } catch {
+    } catch (error) {
+      const rawCode = typeof error?.code === 'string' ? error.code.trim() : '';
+      const rawName = typeof error?.name === 'string' ? error.name.trim() : '';
+      const safeCode = /^[a-z0-9_./-]{1,64}$/i.test(rawCode)
+        ? rawCode
+        : /^[a-z0-9_-]{1,64}$/i.test(rawName)
+          ? rawName
+          : 'unknown_error';
+      console.warn('Unable to sync user profile during auth state change:', safeCode);
       callback({
         uid: firebaseUser.uid,
         email: firebaseUser.email,
@@ -91,16 +104,21 @@ export const onAuthChange = (callback) => {
 
 // ── Password Reset (Send Email) ──────────────────────────────────────────────
 export const sendPasswordResetLink = async (email) => {
-  await sendPasswordResetEmail(auth, email);
-  // Return a dummy token/shortCode shape so existing UI code doesn't break
-  return { token: null, shortCode: null };
+  return requestPasswordReset(
+    (normalizedEmail) => sendPasswordResetEmail(auth, normalizedEmail),
+    email
+  );
 };
 
 // ── Password Reset (Complete) ────────────────────────────────────────────────
-export const completePasswordReset = async (email, tokenOrCode, newPassword) => {
-  // tokenOrCode here is the oobCode from the Firebase reset email link
-  await verifyPasswordResetCode(auth, tokenOrCode);
-  await confirmPasswordReset(auth, tokenOrCode, newPassword);
+export const completePasswordReset = async (_email, tokenOrCode, newPassword) => {
+  // tokenOrCode must be the real oobCode from Firebase's password-reset email link
+  return performPasswordReset(
+    (code) => verifyPasswordResetCode(auth, code),
+    (code, password) => confirmPasswordReset(auth, code, password),
+    tokenOrCode,
+    newPassword
+  );
 };
 
 // ── Update Password ──────────────────────────────────────────────────────────

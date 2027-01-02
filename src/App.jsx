@@ -1,5 +1,5 @@
 import { useState, useEffect } from 'react';
-import { Routes, Route, Navigate } from 'react-router';
+import { Routes, Route, Navigate, useLocation } from 'react-router';
 import { ToastContainer } from 'react-toastify';
 import 'react-toastify/dist/ReactToastify.css';
 
@@ -9,6 +9,7 @@ import Login from './components/Auth/Login';
 import Signup from './components/Auth/Signup';
 import ForgotPassword from './components/Auth/ForgotPassword';
 import ResetPassword from './components/Auth/ResetPassword';
+import AgentAuthorize from './components/Auth/AgentAuthorize';
 import Dashboard from './components/Dashboard/Dashboard';
 import CalendarPage from './components/Calendar/Calendar';
 import ProtectedRoute from './components/UI/ProtectedRoute';
@@ -17,6 +18,8 @@ import { TOAST_CONFIG } from './utils/constants';
 
 const AppContent = () => {
   const { user, loading } = useAuth();
+  const location = useLocation();
+  const isAuthorizePage = location.pathname === '/agent/authorize';
   const [darkMode, setDarkMode] = useState(() => {
     const saved = localStorage.getItem('darkMode');
     return saved ? JSON.parse(saved) : window.matchMedia('(prefers-color-scheme: dark)').matches;
@@ -37,11 +40,11 @@ const AppContent = () => {
 
   return (
     <div className="min-h-screen bg-surface-50 dark:bg-surface-950 transition-colors duration-300">
-      {user && (
+      {user && !isAuthorizePage && (
         <Navbar darkMode={darkMode} setDarkMode={setDarkMode} />
       )}
       
-      <main className={user ? 'pt-16' : ''}>
+      <main className={user && !isAuthorizePage ? 'pt-16' : ''}>
         <Routes>
           <Route
             path="/login"
@@ -58,6 +61,10 @@ const AppContent = () => {
           <Route
             path="/reset-password"
             element={<ResetPassword />}
+          />
+          <Route
+            path="/agent/authorize"
+            element={<AgentAuthorize />}
           />
           <Route
             path="/"

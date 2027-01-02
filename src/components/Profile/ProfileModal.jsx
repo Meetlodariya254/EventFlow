@@ -6,8 +6,11 @@ import {
 } from 'lucide-react';
 import { useAuth } from '../../contexts/AuthContext';
 import { toast } from 'react-toastify';
-import { doc, getDoc, setDoc } from 'firebase/firestore';
-import { db } from '../../firebase/config';
+import {
+  fetchWhatsAppConfigStatus,
+  saveWhatsAppConfig,
+  removeWhatsAppConfig,
+} from '../../firebase/whatsappConfig';
 
 export default function ProfileModal({ isOpen, onClose }) {
   const { user, updateProfile, updatePassword } = useAuth();
@@ -19,11 +22,15 @@ export default function ProfileModal({ isOpen, onClose }) {
   const [mobileNumber, setMobileNumber] = useState('');
   const [profileLoading, setProfileLoading] = useState(false);
 
-  // WhatsApp — Green API
+  // WhatsApp — Green API (write-only inputs; raw tokens are never returned from server)
   const [greenInstanceId, setGreenInstanceId] = useState('');
   const [greenToken, setGreenToken] = useState('');
   const [waLoading, setWaLoading] = useState(false);
   const [waConfigured, setWaConfigured] = useState(false);
+  const [waInstanceMasked, setWaInstanceMasked] = useState('');
+  const [waSource, setWaSource] = useState('');
+  const [waLegacyPresent, setWaLegacyPresent] = useState(false);
+  const [waStatusLoading, setWaStatusLoading] = useState(false);
 
   // Security
   const [currentPassword, setCurrentPassword] = useState('');
@@ -41,26 +48,43 @@ export default function ProfileModal({ isOpen, onClose }) {
     }
   }, [user, isOpen]);
 
-  // Load Green API credentials when WhatsApp tab opens
+  const applyWaStatus = (status) => {
+    setWaConfigured(Boolean(status?.configured));
+    setWaInstanceMasked(status?.instanceIdMasked || '');
+    setWaSource(status?.source || '');
+    setWaLegacyPresent(Boolean(status?.legacyPresent));
+  };
+
+  // Clear write-only credential inputs whenever the modal closes or tab changes.
   useEffect(() => {
-    if (activeTab !== 'whatsapp' || !user?.uid) return;
+    if (!isOpen || activeTab !== 'whatsapp') {
+      setGreenInstanceId('');
+      setGreenToken('');
+    }
+  }, [isOpen, activeTab]);
+
+  // Load masked Green API configuration status when WhatsApp tab opens (never raw credentials).
+  useEffect(() => {
+    if (!isOpen || activeTab !== 'whatsapp' || !user?.uid) return;
+    let active = true;
     const load = async () => {
+      setWaStatusLoading(true);
       try {
-        const userDoc = await getDoc(doc(db, 'users', user.uid));
-        if (userDoc.exists()) {
-          const data = userDoc.data();
-          if (data.greenApiInstanceId) {
-            setGreenInstanceId(data.greenApiInstanceId);
-            setGreenToken(data.greenApiToken || '');
-            setWaConfigured(true);
-          }
-        }
+        const status = await fetchWhatsAppConfigStatus();
+        if (active) applyWaStatus(status);
       } catch (err) {
-        console.error('Failed to load Green API credentials:', err);
+        if (active) {
+          toast.error(err?.message || 'Failed to load WhatsApp configuration status');
+        }
+      } finally {
+        if (active) setWaStatusLoading(false);
       }
     };
     load();
-  }, [activeTab, user]);
+    return () => {
+      active = false;
+    };
+  }, [activeTab, isOpen, user]);
 
   const handleSaveProfile = async (e) => {
     e.preventDefault();
@@ -78,21 +102,47 @@ export default function ProfileModal({ isOpen, onClose }) {
 
   const handleSaveWhatsApp = async (e) => {
     e.preventDefault();
-    if (!greenInstanceId.trim() || !greenToken.trim()) {
+    const trimmedId = greenInstanceId.trim();
+    const trimmedToken = greenToken.trim();
+    if (!trimmedId || !trimmedToken) {
       toast.error('Both Instance ID and API Token are required');
+      return;
+    }
+    if (!/^\d{4,20}$/.test(trimmedId)) {
+      toast.error('Instance ID must contain 4 to 20 digits only');
       return;
     }
     setWaLoading(true);
     try {
-      await setDoc(
-        doc(db, 'users', user.uid),
-        { greenApiInstanceId: greenInstanceId.trim(), greenApiToken: greenToken.trim() },
-        { merge: true }
-      );
-      setWaConfigured(true);
+      const status = await saveWhatsAppConfig({
+        instanceId: trimmedId,
+        apiToken: trimmedToken,
+      });
+      applyWaStatus(status);
+      setGreenInstanceId('');
+      setGreenToken('');
       toast.success('WhatsApp connected! Reminders will now be sent from your personal number.');
     } catch (err) {
-      toast.error(err.message || 'Failed to save credentials');
+      toast.error(err?.message || 'Failed to save credentials');
+    } finally {
+      setWaLoading(false);
+    }
+  };
+
+  const handleRemoveWhatsApp = async () => {
+    setWaLoading(true);
+    try {
+      const status = await removeWhatsAppConfig();
+      applyWaStatus(status);
+      setGreenInstanceId('');
+      setGreenToken('');
+      if (status?.legacyPresent) {
+        toast.info('Saved server configuration removed. Legacy profile fields remain until migration cleanup.');
+      } else {
+        toast.success('Custom WhatsApp configuration removed. Using global system WhatsApp.');
+      }
+    } catch (err) {
+      toast.error(err?.message || 'Failed to remove WhatsApp configuration');
     } finally {
       setWaLoading(false);
     }
@@ -212,13 +262,24 @@ export default function ProfileModal({ isOpen, onClose }) {
               <Info size={18} className={`mt-0.5 shrink-0 ${waConfigured ? 'text-emerald-600 dark:text-emerald-400' : 'text-indigo-600 dark:text-indigo-400'}`} />
               <div>
                 <p className={`text-sm font-semibold ${waConfigured ? 'text-emerald-700 dark:text-emerald-300' : 'text-indigo-700 dark:text-indigo-300'}`}>
-                  {waConfigured ? '✅ Custom WhatsApp Connected' : '🚀 Global Server WhatsApp Active (Default)'}
+                  {waStatusLoading
+                    ? 'Checking WhatsApp status...'
+                    : waConfigured
+                      ? `✅ Custom WhatsApp Connected${waInstanceMasked ? ` (${waInstanceMasked})` : ''}`
+                      : '🚀 Global Server WhatsApp Active (Default)'}
                 </p>
                 <p className="text-xs text-surface-600 dark:text-surface-400 mt-0.5 leading-relaxed">
                   {waConfigured
-                    ? 'Reminders are sent from your personal WhatsApp number. Voice calls only fire if unread after 2 minutes.'
+                    ? waSource === 'legacy_users_doc'
+                      ? 'Legacy configuration detected. Re-enter and save your credentials below to store them in server-only storage.'
+                      : 'Reminders are sent from your personal WhatsApp number. Stored credentials are never sent back to the browser.'
                     : 'Reminders are automatically sent using the system Green API number. Optionally configure below to send from your personal number.'}
                 </p>
+                {waLegacyPresent && waSource !== 'legacy_users_doc' && (
+                  <p className="text-[11px] text-amber-600 dark:text-amber-400 mt-1">
+                    Legacy profile WhatsApp fields are still present and awaiting cleanup migration.
+                  </p>
+                )}
               </div>
             </div>
 
@@ -265,9 +326,9 @@ export default function ProfileModal({ isOpen, onClose }) {
                 <label className="label-text">Instance ID</label>
                 <div className="relative">
                   <Hash className="absolute left-3.5 top-1/2 -translate-y-1/2 w-4 h-4 text-surface-400" />
-                  <input type="text" required className="input-field pl-10 font-mono text-sm"
+                  <input type="text" required autoComplete="off" className="input-field pl-10 font-mono text-sm"
                     value={greenInstanceId} onChange={(e) => setGreenInstanceId(e.target.value)}
-                    placeholder="e.g. 1101234567" />
+                    placeholder={waInstanceMasked ? `Saved: ${waInstanceMasked} (enter to replace)` : 'e.g. 1101234567'} />
                 </div>
                 <p className="text-[11px] text-surface-400 mt-1">Found in your Green API instance dashboard.</p>
               </div>
@@ -276,19 +337,33 @@ export default function ProfileModal({ isOpen, onClose }) {
                 <label className="label-text">API Token</label>
                 <div className="relative">
                   <Key className="absolute left-3.5 top-1/2 -translate-y-1/2 w-4 h-4 text-surface-400" />
-                  <input type="password" required className="input-field pl-10 font-mono text-sm"
+                  <input type="password" required autoComplete="new-password" className="input-field pl-10 font-mono text-sm"
                     value={greenToken} onChange={(e) => setGreenToken(e.target.value)}
-                    placeholder="Your Green API token" />
+                    placeholder={waConfigured ? 'Enter new API token to update (write-only)' : 'Your Green API token'} />
                 </div>
-                <p className="text-[11px] text-surface-400 mt-1">Found next to the Instance ID on the dashboard.</p>
+                <p className="text-[11px] text-surface-400 mt-1">Write-only: existing tokens are never displayed again.</p>
               </div>
 
-              <div className="pt-2 flex justify-end gap-3 border-t border-surface-200 dark:border-surface-700">
-                <button type="button" onClick={onClose} className="btn-secondary px-5">Cancel</button>
-                <button type="submit" disabled={waLoading} className="btn-primary px-6 flex items-center gap-2">
-                  {waLoading ? <Loader2 size={16} className="animate-spin" /> : <MessageCircle size={16} />}
-                  Connect WhatsApp
-                </button>
+              <div className="pt-2 flex flex-wrap justify-between items-center gap-3 border-t border-surface-200 dark:border-surface-700">
+                <div>
+                  {waSource === 'userSecrets' && (
+                    <button
+                      type="button"
+                      onClick={handleRemoveWhatsApp}
+                      disabled={waLoading || waStatusLoading}
+                      className="btn-danger px-4 text-sm"
+                    >
+                      Remove
+                    </button>
+                  )}
+                </div>
+                <div className="flex gap-3">
+                  <button type="button" onClick={onClose} className="btn-secondary px-5">Cancel</button>
+                  <button type="submit" disabled={waLoading} className="btn-primary px-6 flex items-center gap-2">
+                    {waLoading ? <Loader2 size={16} className="animate-spin" /> : <MessageCircle size={16} />}
+                    {waConfigured ? 'Update WhatsApp' : 'Connect WhatsApp'}
+                  </button>
+                </div>
               </div>
             </form>
           </div>

@@ -2,42 +2,175 @@ rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
 
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidString(val, minLen, maxLen) {
+      return val is string && val.size() >= minLen && val.size() <= maxLen;
+    }
+
+    function isOptionalString(data, field, maxLen) {
+      return !(field in data) || (data[field] is string && data[field].size() <= maxLen);
+    }
+
+    function isValidEventCategory(val) {
+      return val in ['work', 'personal', 'birthday', 'meeting', 'other'];
+    }
+
+    function isValidUserProfileFields(data) {
+      return isOptionalString(data, 'displayName', 120)
+        && isOptionalString(data, 'email', 320)
+        && isOptionalString(data, 'mobileNumber', 30);
+    }
+
+    function isValidEventFields(data) {
+      return data.title is string
+        && data.title.trim().size() > 0
+        && data.title.size() <= 160
+        && data.date is timestamp
+        && (!('eventDateTimeUTC' in data) || data.eventDateTimeUTC is timestamp)
+        && isOptionalString(data, 'startTime', 20)
+        && isOptionalString(data, 'endTime', 20)
+        && isOptionalString(data, 'description', 2000)
+        && isOptionalString(data, 'notes', 2000)
+        && isOptionalString(data, 'personName', 120)
+        && isOptionalString(data, 'mobileNumber', 30)
+        && isOptionalString(data, 'personEmail', 320)
+        && (!('category' in data) || (data.category is string && isValidEventCategory(data.category)))
+        && (!('createdAt' in data) || data.createdAt is timestamp)
+        && (!('updatedAt' in data) || data.updatedAt is timestamp);
+    }
+
     // ── Users: each user owns their own profile doc ──────────────
+    // Note: Firestore rules enforce document-level reads (not field-level reads),
+    // so legacy greenApi* fields, if present on an existing doc, cannot be hidden
+    // on read by rules alone. AuthContext strips them client-side, and client
+    // writes to greenApiInstanceId / greenApiToken are blocked below.
     match /users/{userId} {
-      allow read, write: if request.auth != null && request.auth.uid == userId;
+      allow read: if isOwner(userId);
+
+      allow create: if isOwner(userId)
+                    && request.resource.data.keys().hasOnly([
+                      'uid', 'email', 'displayName', 'mobileNumber', 'createdAt'
+                    ])
+                    && !request.resource.data.keys().hasAny([
+                      'greenApiInstanceId', 'greenApiToken'
+                    ])
+                    && request.resource.data.uid == userId
+                    && isValidUserProfileFields(request.resource.data)
+                    && (
+                      !('createdAt' in request.resource.data)
+                      || isValidString(request.resource.data.createdAt, 1, 64)
+                      || request.resource.data.createdAt is timestamp
+                    );
+
+      allow update: if isOwner(userId)
+                    && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+                      'uid', 'email', 'displayName', 'mobileNumber'
+                    ])
+                    && !request.resource.data.diff(resource.data).affectedKeys().hasAny([
+                      'greenApiInstanceId', 'greenApiToken'
+                    ])
+                    && (
+                      !('uid' in resource.data)
+                      || request.resource.data.uid == resource.data.uid
+                    )
+                    && (
+                      !('uid' in request.resource.data)
+                      || request.resource.data.uid == userId
+                    )
+                    && isValidUserProfileFields(request.resource.data);
+
+      allow delete: if false;
+    }
+
+    // ── Server-only per-user secrets (Cloud Functions Admin SDK only) ──
+    match /userSecrets/{userId} {
+      allow read, write: if false;
     }
 
     // ── Events ────────────────────────────────────────────────────
     match /events/{eventId} {
       // Read: only the owner
-      allow read: if request.auth != null
+      allow read: if isSignedIn()
                   && request.auth.uid == resource.data.userId;
 
-      // Create: authenticated user must set themselves as owner
-      allow create: if request.auth != null
+      // Create: authenticated user must set themselves as owner, only allowed
+      // client fields (server-managed reminder fields are forbidden on create).
+      allow create: if isSignedIn()
+                    && request.resource.data.keys().hasOnly([
+                      'userId', 'title', 'date', 'startTime', 'endTime',
+                      'description', 'personName', 'mobileNumber', 'personEmail',
+                      'category', 'notes', 'eventDateTimeUTC', 'createdAt', 'updatedAt'
+                    ])
+                    && !request.resource.data.keys().hasAny([
+                      'reminderStatus', 'whatsappSentAt', 'voiceCallAttemptAt'
+                    ])
                     && request.resource.data.userId == request.auth.uid
-                    && request.resource.data.title is string
-                    && request.resource.data.title.size() > 0;
+                    && isValidEventFields(request.resource.data)
+                    && 'createdAt' in request.resource.data
+                    && 'updatedAt' in request.resource.data;
 
-      // Update: owner only, cannot change userId
-      allow update: if request.auth != null
+      // Update: owner only, cannot reassign userId, cannot mutate server-managed
+      // reminder/dispatch fields or createdAt. Validates resulting document.
+      allow update: if isSignedIn()
                     && request.auth.uid == resource.data.userId
-                    && request.resource.data.userId == resource.data.userId;
+                    && request.resource.data.userId == resource.data.userId
+                    && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+                      'title', 'date', 'startTime', 'endTime',
+                      'description', 'personName', 'mobileNumber', 'personEmail',
+                      'category', 'notes', 'eventDateTimeUTC', 'updatedAt'
+                    ])
+                    && !request.resource.data.diff(resource.data).affectedKeys().hasAny([
+                      'reminderStatus', 'whatsappSentAt', 'voiceCallAttemptAt', 'createdAt'
+                    ])
+                    && isValidEventFields(request.resource.data);
 
       // Delete: owner only
-      allow delete: if request.auth != null
+      allow delete: if isSignedIn()
                     && request.auth.uid == resource.data.userId;
     }
 
     // ── Reminders ─────────────────────────────────────────────────
     match /reminders/{reminderId} {
       // Read: only the owner can see their reminders
-      allow read: if request.auth != null
+      allow read: if isSignedIn()
                   && request.auth.uid == resource.data.userId;
 
       // Writes are done exclusively by Cloud Functions via Admin SDK
       // (Admin SDK bypasses all security rules)
       allow write: if false;
+    }
+
+    // ── Server-only OAuth 2.1 / Agent API collections (Admin SDK only) ──
+    match /oauthClients/{clientId} {
+      allow read, write: if false;
+    }
+
+    match /oauthAuthCodes/{codeHash} {
+      allow read, write: if false;
+    }
+
+    match /agentAccessTokens/{tokenHash} {
+      allow read, write: if false;
+    }
+
+    match /oauthRateLimits/{bucketHash} {
+      allow read, write: if false;
+    }
+
+    match /agentAuditLogs/{logId} {
+      allow read, write: if false;
+    }
+
+    // ── Explicit default-deny catch-all ───────────────────────────
+    match /{document=**} {
+      allow read, write: if false;
     }
   }
 }

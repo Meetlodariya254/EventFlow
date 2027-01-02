@@ -3,47 +3,52 @@ import { Link, useNavigate, useSearchParams } from 'react-router';
 import { useAuth } from '../../contexts/AuthContext';
 import { toast } from 'react-toastify';
 import { Lock, Eye, EyeOff, Loader2, ShieldCheck, ArrowLeft } from 'lucide-react';
+import {
+  extractResetCodeFromParams,
+  isRecoverableResetCodeError,
+} from '../../utils/passwordReset';
 
-export default function ResetPassword() {
-  const [searchParams] = useSearchParams();
-  const urlToken = searchParams.get('token');
-  const urlEmail = searchParams.get('email');
-  const urlPreview = searchParams.get('preview');
+function ResetPasswordForm({ searchParams }) {
+  const parsedLink = extractResetCodeFromParams(searchParams);
+  const urlCode = parsedLink.code;
+  const urlEmail = searchParams.get('email') || '';
 
-  const [manualEmail, setManualEmail] = useState(urlEmail || '');
-  const [manualCode, setManualCode] = useState(urlToken || '');
+  const [manualCode, setManualCode] = useState(urlCode);
   const [newPassword, setNewPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [loading, setLoading] = useState(false);
-  const [error, setError] = useState('');
+  const [error, setError] = useState(parsedLink.error || '');
+  const [errorCode, setErrorCode] = useState(
+    parsedLink.isInvalidMode ? 'validation/missing-code' : ''
+  );
 
   const { completePasswordReset } = useAuth();
   const navigate = useNavigate();
 
   function validate() {
     setError('');
-    const targetEmail = urlEmail || manualEmail.trim();
-    const targetToken = urlToken || manualCode.trim();
+    setErrorCode('');
+    const targetCode = (urlCode || manualCode).trim();
 
-    if (!targetEmail) {
-      setError('Email address is required');
-      return false;
-    }
-    if (!targetToken) {
-      setError('Verification code is required');
+    if (!targetCode || targetCode === 'null' || targetCode === 'code') {
+      setError('A valid reset code from your password reset email is required');
+      setErrorCode('validation/missing-code');
       return false;
     }
     if (!newPassword) {
       setError('New password is required');
+      setErrorCode('validation/missing-password');
       return false;
     }
     if (newPassword.length < 6) {
       setError('Password must be at least 6 characters');
+      setErrorCode('validation/weak-password');
       return false;
     }
     if (newPassword !== confirmPassword) {
       setError('Passwords do not match');
+      setErrorCode('validation/password-mismatch');
       return false;
     }
     return true;
@@ -53,22 +58,23 @@ export default function ResetPassword() {
     e.preventDefault();
     if (!validate()) return;
 
-    const targetEmail = urlEmail || manualEmail.trim();
-    const targetToken = urlToken || manualCode.trim();
+    const targetCode = (urlCode || manualCode).trim();
 
     setLoading(true);
     try {
-      await completePasswordReset(targetEmail, targetToken, newPassword);
+      await completePasswordReset(urlEmail, targetCode, newPassword);
       toast.success('Password changed successfully! Please log in.');
       navigate('/login');
     } catch (err) {
-      setError(err.message || 'Invalid verification code.');
+      setError(err.message || 'Could not reset your password. Please request a new reset link.');
+      setErrorCode(err?.code || '');
     } finally {
       setLoading(false);
     }
   }
 
-  const isAutoLink = Boolean(urlToken && urlEmail);
+  const isAutoLink = Boolean(urlCode && !parsedLink.isInvalidMode);
+  const showRecoveryLink = !parsedLink.isInvalidMode && isRecoverableResetCodeError(errorCode);
 
   return (
     <div id="reset-password-page" className="gradient-mesh min-h-screen flex items-center justify-center px-4 py-12">
@@ -82,63 +88,48 @@ export default function ResetPassword() {
             Set New Password
           </h1>
           <p className="font-body text-xs text-gray-500 dark:text-gray-400 mt-2 leading-relaxed">
-            {isAutoLink ? `Verifying account: ${urlEmail}` : 'Enter the 6-digit verification code sent to your email'}
+            {isAutoLink
+              ? urlEmail
+                ? `Verifying account: ${urlEmail}`
+                : 'Choose a new password for your EventFlow account'
+              : 'Open the link sent to your email, or paste the reset code (oobCode) below'}
           </p>
         </div>
 
-        {urlPreview && (
-          <div className="mb-6">
-            <a
-              href={urlPreview}
-              target="_blank"
-              rel="noreferrer"
-              className="block w-full text-center bg-amber-500 hover:bg-amber-600 text-white font-bold py-3 px-4 rounded-xl transition-all shadow-md text-xs no-underline"
+        {parsedLink.isInvalidMode && (
+          <div className="mb-6 p-4 rounded-xl bg-red-500/10 border border-red-500/30 text-xs text-red-600 dark:text-red-300 text-center space-y-2">
+            <p>{parsedLink.error}</p>
+            <Link
+              to="/forgot-password"
+              className="inline-block font-semibold text-indigo-500 hover:text-indigo-600 dark:text-indigo-400 hover:underline"
             >
-              🔗 Open Test Email to copy 6-Digit Code
-            </a>
+              Request a new password reset email
+            </Link>
           </div>
         )}
 
         <form onSubmit={handleSubmit} className="space-y-4" noValidate>
           {!isAutoLink && (
-            <>
-              <div>
-                <label htmlFor="reset-manual-email" className="label-text">
-                  Registered Email Address
-                </label>
-                <input
-                  id="reset-manual-email"
-                  type="email"
-                  required
-                  className="input-field"
-                  placeholder="name@example.com"
-                  value={manualEmail}
-                  onChange={(e) => {
-                    setManualEmail(e.target.value);
-                    if (error) setError('');
-                  }}
-                />
-              </div>
-
-              <div>
-                <label htmlFor="reset-manual-code" className="label-text">
-                  6-Digit Verification Code
-                </label>
-                <input
-                  id="reset-manual-code"
-                  type="text"
-                  required
-                  maxLength={10}
-                  className="input-field font-mono tracking-widest text-center text-lg font-bold text-indigo-500"
-                  placeholder="123456"
-                  value={manualCode}
-                  onChange={(e) => {
-                    setManualCode(e.target.value);
-                    if (error) setError('');
-                  }}
-                />
-              </div>
-            </>
+            <div>
+              <label htmlFor="reset-manual-code" className="label-text">
+                Reset Code (from email link)
+              </label>
+              <input
+                id="reset-manual-code"
+                type="text"
+                required
+                className="input-field font-mono text-sm text-indigo-500"
+                placeholder="Paste oobCode from your reset email link"
+                value={manualCode}
+                onChange={(e) => {
+                  setManualCode(e.target.value);
+                  if (error) {
+                    setError('');
+                    setErrorCode('');
+                  }
+                }}
+              />
+            </div>
           )}
 
           <div>
@@ -156,7 +147,10 @@ export default function ResetPassword() {
                 value={newPassword}
                 onChange={(e) => {
                   setNewPassword(e.target.value);
-                  if (error) setError('');
+                  if (error) {
+                    setError('');
+                    setErrorCode('');
+                  }
                 }}
               />
               <button
@@ -184,11 +178,26 @@ export default function ResetPassword() {
                 value={confirmPassword}
                 onChange={(e) => {
                   setConfirmPassword(e.target.value);
-                  if (error) setError('');
+                  if (error) {
+                    setError('');
+                    setErrorCode('');
+                  }
                 }}
               />
             </div>
-            {error && <p className="text-red-500 text-xs mt-2 font-medium text-center">{error}</p>}
+            {error && (
+              <div className="mt-2 text-center space-y-1.5">
+                <p className="text-red-500 text-xs font-medium">{error}</p>
+                {showRecoveryLink && (
+                  <Link
+                    to="/forgot-password"
+                    className="inline-block text-xs font-semibold text-indigo-500 hover:text-indigo-600 dark:text-indigo-400 hover:underline"
+                  >
+                    Request a new password reset email
+                  </Link>
+                )}
+              </div>
+            )}
           </div>
 
           <button
@@ -220,4 +229,10 @@ export default function ResetPassword() {
       </div>
     </div>
   );
+}
+
+export default function ResetPassword() {
+  const [searchParams] = useSearchParams();
+  // Key by URL query string so changing oobCode/mode while mounted cleanly re-parses and resets state.
+  return <ResetPasswordForm key={searchParams.toString()} searchParams={searchParams} />;
 }

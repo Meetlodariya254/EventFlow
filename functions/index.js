@@ -1,11 +1,47 @@
 const { onSchedule } = require("firebase-functions/v2/scheduler");
 const { onDocumentCreated } = require("firebase-functions/v2/firestore");
-const { onRequest } = require("firebase-functions/v2/https");
+const { onRequest, onCall, HttpsError } = require("firebase-functions/v2/https");
 const { logger } = require("firebase-functions");
-const admin = require("firebase-admin");
+const { initializeApp, getApps, getApp } = require("firebase-admin/app");
+const { getFirestore, FieldValue } = require("firebase-admin/firestore");
+const { getAuth } = require("firebase-admin/auth");
+const { createAgentApiHandler } = require("./agentApi");
+const { buildVoiceReminderTwiml } = require("./twiml");
+const {
+  buildSentReminderUpdate,
+  resolveStatusCheckCredentials,
+  createGreenApiWebhookHandler,
+} = require("./greenApiWebhookSecurity");
+const {
+  USER_SECRETS_COLLECTION,
+  resolveGreenApiCredentials,
+  createCredentialError,
+} = require("./credentials");
+const {
+  redactSensitiveText,
+  maskPhoneForLog,
+  sanitizeGreenApiError,
+  sanitizeTwilioError,
+} = require("./redaction");
+const {
+  createSetWhatsAppConfigHandler,
+  createGetWhatsAppConfigStatusHandler,
+  createClearWhatsAppConfigHandler,
+} = require("./whatsappConfig");
 
-admin.initializeApp();
-const db = admin.firestore();
+const app = getApps().length ? getApp() : initializeApp();
+const db = getFirestore(app);
+const adminAuth = getAuth(app);
+
+async function getUserSecretDoc(uid) {
+  const snap = await db.collection(USER_SECRETS_COLLECTION).doc(uid).get();
+  return snap.exists ? snap.data() : null;
+}
+
+async function getLegacyUserDoc(uid) {
+  const snap = await db.collection("users").doc(uid).get();
+  return snap.exists ? snap.data() : null;
+}
 
 // ============================================================
 // HELPER: Send WhatsApp via Green API (free, personal number)
@@ -13,30 +49,28 @@ const db = admin.firestore();
 // Free plan: 100 messages/month. No Meta account needed.
 // ============================================================
 async function sendGreenApiWhatsApp({ mobileNumber, message, userId }) {
-  let instanceId = process.env.GREEN_API_INSTANCE_ID?.trim();
-  let apiToken   = process.env.GREEN_API_TOKEN?.trim();
+  const creds = await resolveGreenApiCredentials({
+    userId,
+    env: process.env,
+    getUserSecret: getUserSecretDoc,
+    getUserDoc: getLegacyUserDoc,
+  });
 
-  if (userId) {
-    try {
-      const userDoc = await db.collection("users").doc(userId).get();
-      if (userDoc.exists) {
-        const userData = userDoc.data();
-        if (userData.greenApiInstanceId && userData.greenApiToken) {
-          instanceId = String(userData.greenApiInstanceId).trim();
-          apiToken   = String(userData.greenApiToken).trim();
-        }
-      }
-    } catch (err) {
-      logger.warn(`Could not fetch user doc for ${userId}, using fallback env vars:`, err.message);
-    }
-  }
-
-  if (!instanceId || !apiToken) {
-    throw new Error(
-      "Green API credentials not configured. " +
-      "Go to Profile → WhatsApp Setup to add your Instance ID and Token."
+  if (!creds.ok) {
+    throw createCredentialError(
+      creds.reason,
+      "Green API credentials not configured or invalid."
     );
   }
+
+  if (creds.legacyPlaintextSource) {
+    logger.warn("Using legacy plaintext Green API credentials from users/{uid}", {
+      event: "legacy_plaintext_user_credentials",
+      userId,
+    });
+  }
+
+  const { instanceId, apiToken, dispatchMode } = creds;
 
   // chatId format: countryCode+number@c.us  (no + or spaces)
   let phone = mobileNumber.replace(/[^\d]/g, "");
@@ -55,21 +89,61 @@ async function sendGreenApiWhatsApp({ mobileNumber, message, userId }) {
       });
       break;
     } catch (err) {
-      if (attempt === 3) throw err;
-      logger.warn(`Green API fetch attempt ${attempt} failed: ${err.message}. Retrying...`);
+      if (attempt === 3) {
+        const sanitized = sanitizeGreenApiError({ err, extraSecrets: [apiToken] });
+        const safeErr = new Error(sanitized.clientMessage);
+        safeErr.code = sanitized.code;
+        safeErr.logContext = sanitized.logContext;
+        throw safeErr;
+      }
+      logger.warn("Green API fetch attempt failed; retrying", {
+        event: "green_api_fetch_retry",
+        attempt,
+        detail: redactSensitiveText(err?.message, [apiToken]),
+      });
       await new Promise((r) => setTimeout(r, 1500));
     }
   }
 
-  const result = await response.json();
+  let result = null;
+  try {
+    result = await response.json();
+  } catch (parseErr) {
+    const sanitized = sanitizeGreenApiError({
+      err: parseErr,
+      status: response.status,
+      extraSecrets: [apiToken],
+    });
+    const safeErr = new Error(sanitized.clientMessage);
+    safeErr.code = sanitized.code;
+    safeErr.logContext = sanitized.logContext;
+    throw safeErr;
+  }
 
-  if (!response.ok || result.error) {
-    throw new Error(`Green API error: ${JSON.stringify(result)}`);
+  if (!response.ok || result?.error) {
+    const sanitized = sanitizeGreenApiError({
+      status: response.status,
+      result,
+      extraSecrets: [apiToken],
+    });
+    const safeErr = new Error(sanitized.clientMessage);
+    safeErr.code = sanitized.code;
+    safeErr.logContext = sanitized.logContext;
+    throw safeErr;
   }
 
   const messageId = result.idMessage;
-  logger.info(`Green API WhatsApp sent to ${chatId}, messageId: ${messageId}`);
-  return messageId;
+  logger.info("Green API WhatsApp sent", {
+    event: "green_api_sent",
+    recipient: maskPhoneForLog(chatId),
+    messageId,
+    dispatchMode,
+  });
+  return {
+    messageId,
+    instanceId,
+    dispatchMode,
+  };
 }
 
 // ============================================================
@@ -145,7 +219,7 @@ exports.checkAndSendReminders = onSchedule(
               whatsappMessageId: null,
               whatsappReadStatus: "unknown",
               voiceCallStatus:  "pending",
-              createdAt: admin.firestore.FieldValue.serverTimestamp(),
+              createdAt: FieldValue.serverTimestamp(),
             });
 
             reminderCount++;
@@ -219,31 +293,42 @@ exports.sendWhatsAppReminder = onDocumentCreated(
         `${notesText}\n\n` +
         `Don't miss it! ⏰`;
 
-      const messageId = await sendGreenApiWhatsApp({
+      const { messageId, instanceId, dispatchMode } = await sendGreenApiWhatsApp({
         mobileNumber: reminderData.mobileNumber,
         message,
         userId: reminderData.userId,
       });
 
-      await snapshot.ref.update({
-        whatsappStatus:   "sent",
-        whatsappMessageId: messageId,
-        whatsappSentAt:   admin.firestore.FieldValue.serverTimestamp(),
-      });
+      await snapshot.ref.update(
+        buildSentReminderUpdate({
+          messageId,
+          instanceId,
+          dispatchMode,
+          sentAt: FieldValue.serverTimestamp(),
+        })
+      );
 
       if (reminderData.eventId) {
         await db.collection("events").doc(reminderData.eventId).update({
           reminderStatus: "whatsapp_sent",
-          whatsappSentAt: admin.firestore.FieldValue.serverTimestamp(),
+          whatsappSentAt: FieldValue.serverTimestamp(),
         }).catch(() => {});
       }
 
       logger.info(`WhatsApp sent for reminder ${reminderId}, messageId: ${messageId}`);
     } catch (error) {
-      logger.error(`Error sending WhatsApp for reminder ${reminderId}:`, error.message);
+      const safeError = error?.logContext
+        ? { code: error.code, clientMessage: error.message, logContext: error.logContext }
+        : sanitizeGreenApiError({ err: error });
+      logger.error("Error sending WhatsApp reminder", {
+        event: "green_api_send_failed",
+        reminderId,
+        ...safeError.logContext,
+      });
       await snapshot.ref.update({
         whatsappStatus: "failed",
-        whatsappError:  error.message,
+        whatsappError: safeError.clientMessage,
+        whatsappErrorCode: safeError.code,
       });
       if (reminderData.eventId) {
         await db.collection("events").doc(reminderData.eventId).update({
@@ -258,100 +343,27 @@ exports.sendWhatsAppReminder = onDocumentCreated(
 // FUNCTION 3: greenApiWebhook
 // Green API calls this URL when a message is delivered/read.
 // Configure in: green-api.com → Instance → Settings → Webhooks
-//   URL: https://asia-south1-remainder-agent.cloudfunctions.net/greenApiWebhook
+//   URL: https://greenapiwebhook-wwyda5agqq-el.a.run.app
+//   Token (webhookUrlToken): value of GREEN_API_WEBHOOK_SECRET (sent as Authorization: Bearer)
 //   Enable: "Notifications of outgoing messages statuses" ✅
 //
 // When status = "read" → voiceCallStatus set to "skipped"
 // → The voice call scheduler will NOT call the user.
+// Auth mode defaults to "enforce" (fail closed). Opt-in "warn" mode exists only
+// for controlled rollout monitoring via GREEN_API_WEBHOOK_AUTH_MODE=warn.
 // ============================================================
 exports.greenApiWebhook = onRequest(
   { region: "asia-south1" },
-  async (req, res) => {
-    if (req.method !== "POST") {
-      res.status(405).send("Method Not Allowed");
-      return;
-    }
-
-    try {
-      const body        = req.body;
-      const webhookType = body?.typeWebhook;
-
-      logger.info(`Green API webhook: ${webhookType}`);
-
-      // outgoingMessageStatus fires when our sent message changes status
-      if (webhookType === "outgoingMessageStatus" || webhookType === "outgoingAPIMessageReceived") {
-        const messageId = body?.idMessage || body?.messageData?.idMessage || body?.instanceData?.idMessage;
-        const statusRaw = body?.status || body?.statusData?.status || body?.statusMessage || "";
-        const status    = String(statusRaw).toLowerCase(); // "sent" | "delivered" | "read" | "failed"
-
-        logger.info(`Green API message status: id=${messageId}, status=${status}`);
-
-        if (messageId && status) {
-          const remindersSnapshot = await db
-            .collection("reminders")
-            .where("whatsappMessageId", "==", messageId)
-            .limit(1)
-            .get();
-
-          if (!remindersSnapshot.empty) {
-            const reminderDoc = remindersSnapshot.docs[0];
-            const updates = {
-              whatsappReadStatus:        status,
-              whatsappStatusUpdatedAt:   admin.firestore.FieldValue.serverTimestamp(),
-            };
-            if (status === "read") {
-              updates.voiceCallStatus = "skipped";
-            }
-            await reminderDoc.ref.update(updates);
-
-            const eventId = reminderDoc.data().eventId;
-            if (eventId) {
-              await db.collection("events").doc(eventId).update({
-                reminderStatus: status === "read" ? "whatsapp_read" : `whatsapp_${status}`,
-              }).catch(() => {});
-            }
-            logger.info(
-              `Reminder ${reminderDoc.id} updated → status: ${status}`
-            );
-          }
-        }
-      } else if (webhookType === "incomingMessageReceived") {
-        // If the user replied on WhatsApp within the reminder window, they saw it!
-        const chatId = body?.senderData?.chatId;
-        if (chatId) {
-          const phone = chatId.replace(/[^\d]/g, "");
-          // Find active reminders for this mobile number
-          const activeReminders = await db
-            .collection("reminders")
-            .where("voiceCallStatus", "==", "pending")
-            .get();
-
-          for (const doc of activeReminders.docs) {
-            const rData = doc.data();
-            const rPhone = (rData.mobileNumber || "").replace(/[^\d]/g, "");
-            if (phone.endsWith(rPhone) || rPhone.endsWith(phone)) {
-              await doc.ref.update({
-                whatsappReadStatus: "read",
-                voiceCallStatus: "skipped",
-                whatsappStatusUpdatedAt: admin.firestore.FieldValue.serverTimestamp(),
-              });
-              if (rData.eventId) {
-                await db.collection("events").doc(rData.eventId).update({
-                  reminderStatus: "whatsapp_read",
-                }).catch(() => {});
-              }
-              logger.info(`Incoming WhatsApp reply from ${chatId} → marked reminder ${doc.id} as read & skipped call.`);
-            }
-          }
-        }
-      }
-
-      res.status(200).send("OK");
-    } catch (error) {
-      logger.error("Error in greenApiWebhook:", error);
-      res.status(500).send("Internal Server Error");
-    }
-  }
+  createGreenApiWebhookHandler({
+    db,
+    serverTimestamp: () => FieldValue.serverTimestamp(),
+    logger,
+    getConfig: () => ({
+      webhookSecret: process.env.GREEN_API_WEBHOOK_SECRET,
+      authMode: process.env.GREEN_API_WEBHOOK_AUTH_MODE,
+      globalInstanceId: process.env.GREEN_API_INSTANCE_ID,
+    }),
+  })
 );
 
 async function checkGreenApiMessageStatus({ instanceId, apiToken, chatId, messageId }) {
@@ -364,13 +376,22 @@ async function checkGreenApiMessageStatus({ instanceId, apiToken, chatId, messag
       body: JSON.stringify({ chatId, idMessage: messageId }),
     });
     if (!res.ok) {
-      logger.warn(`Green API getMessage returned ${res.status}`);
+      const sanitized = sanitizeGreenApiError({ status: res.status, extraSecrets: [apiToken] });
+      logger.warn("Green API getMessage returned non-OK status", {
+        event: "green_api_status_http_error",
+        messageId,
+        ...sanitized.logContext,
+      });
       return null;
     }
     const data = await res.json();
     return (data?.statusMessage || data?.status || data?.statusData?.status || "").toLowerCase();
   } catch (err) {
-    logger.warn(`Failed to check Green API status for ${messageId}:`, err.message);
+    logger.warn("Failed to check Green API status", {
+      event: "green_api_status_fetch_error",
+      messageId,
+      detail: redactSensitiveText(err?.message, [apiToken]),
+    });
     return null;
   }
 }
@@ -416,45 +437,49 @@ exports.checkAndSendVoiceCalls = onSchedule(
           continue;
         }
 
-        // Live check directly via Green API getMessageStatus right before triggering call
+        // Live check directly via Green API getMessage using the originally recorded dispatch identity
         if (reminderData.whatsappMessageId && reminderData.mobileNumber) {
-          let instanceId = process.env.GREEN_API_INSTANCE_ID?.trim();
-          let apiToken   = process.env.GREEN_API_TOKEN?.trim();
-          if (reminderData.userId) {
-            try {
-              const userDoc = await db.collection("users").doc(reminderData.userId).get();
-              if (userDoc.exists) {
-                const ud = userDoc.data();
-                if (ud.greenApiInstanceId && ud.greenApiToken) {
-                  instanceId = String(ud.greenApiInstanceId).trim();
-                  apiToken   = String(ud.greenApiToken).trim();
-                }
-              }
-            } catch (_) {}
-          }
-
-          let phone = reminderData.mobileNumber.replace(/[^\d]/g, "");
-          if (phone.length === 10) phone = "91" + phone;
-          const chatId = `${phone}@c.us`;
-
-          const liveStatus = await checkGreenApiMessageStatus({
-            instanceId,
-            apiToken,
-            chatId,
-            messageId: reminderData.whatsappMessageId,
+          const credResolution = await resolveStatusCheckCredentials({
+            reminderData,
+            env: process.env,
+            getUserSecret: getUserSecretDoc,
+            getUserData: getLegacyUserDoc,
           });
 
-          logger.info(`Live WhatsApp status check for ${reminderDoc.id}: ${liveStatus}`);
-
-          if (liveStatus === "read") {
-            await reminderDoc.ref.update({ voiceCallStatus: "skipped", whatsappReadStatus: "read" });
-            if (reminderData.eventId) {
-              await db.collection("events").doc(reminderData.eventId).update({
-                reminderStatus: "whatsapp_read",
-              }).catch(() => {});
+          if (!credResolution.ok) {
+            logger.warn(
+              `Skipping live WhatsApp status check for ${reminderDoc.id}: ${credResolution.reason}`
+            );
+          } else {
+            if (credResolution.legacyFallback) {
+              logger.warn(
+                `Using legacy credential resolution for reminder ${reminderDoc.id} (missing whatsappInstanceId)`
+              );
             }
-            logger.info(`Live status is READ → skipping voice call for reminder ${reminderDoc.id}`);
-            continue;
+
+            let phone = reminderData.mobileNumber.replace(/[^\d]/g, "");
+            if (phone.length === 10) phone = "91" + phone;
+            const chatId = `${phone}@c.us`;
+
+            const liveStatus = await checkGreenApiMessageStatus({
+              instanceId: credResolution.instanceId,
+              apiToken: credResolution.apiToken,
+              chatId,
+              messageId: reminderData.whatsappMessageId,
+            });
+
+            logger.info(`Live WhatsApp status check for ${reminderDoc.id}: ${liveStatus}`);
+
+            if (liveStatus === "read") {
+              await reminderDoc.ref.update({ voiceCallStatus: "skipped", whatsappReadStatus: "read" });
+              if (reminderData.eventId) {
+                await db.collection("events").doc(reminderData.eventId).update({
+                  reminderStatus: "whatsapp_read",
+                }).catch(() => {});
+              }
+              logger.info(`Live status is READ → skipping voice call for reminder ${reminderDoc.id}`);
+              continue;
+            }
           }
         }
 
@@ -475,50 +500,55 @@ exports.checkAndSendVoiceCalls = onSchedule(
           if (phone.length === 10) phone = "91" + phone;
           const toPhone = "+" + phone;
 
-          let spokenTime = reminderData.eventTime || "";
-          if (spokenTime) {
-            const [h, m] = spokenTime.split(":").map(Number);
-            const period = h >= 12 ? "PM" : "AM";
-            spokenTime = `${h % 12 || 12}:${String(m).padStart(2, "0")} ${period}`;
-          }
-
-          const descText = reminderData.eventDescription
-            ? ` Description: ${reminderData.eventDescription}.`
-            : "";
-          const notesText = reminderData.eventNotes
-            ? ` Notes: ${reminderData.eventNotes}.`
-            : "";
-          const ttsMessage =
-            `Hi ${reminderData.personName}, this is an automated reminder for ` +
-            `${reminderData.eventTitle} scheduled for ${spokenTime}.` +
-            `${descText}${notesText} Please check your schedule. Thank you!`;
+          const twiml = buildVoiceReminderTwiml({
+            personName: reminderData.personName,
+            eventTitle: reminderData.eventTitle,
+            eventTime: reminderData.eventTime,
+            eventDescription: reminderData.eventDescription,
+            eventNotes: reminderData.eventNotes,
+            scheduleNoun: "schedule",
+          });
 
           const call = await twilio.calls.create({
             from:  twilioPhone,
             to:    toPhone,
-            twiml: `<Response><Pause length="2"/><Say voice="Polly.Aditi">${ttsMessage}</Say><Pause length="1"/><Say voice="Polly.Aditi">To repeat: ${ttsMessage}</Say></Response>`,
+            twiml,
           });
 
-          logger.info(`Voice call made to ${toPhone}: ${call.sid}`);
+          logger.info("Voice call initiated", {
+            event: "twilio_call_initiated",
+            reminderId: reminderDoc.id,
+            recipient: maskPhoneForLog(toPhone),
+            callSid: call.sid,
+          });
 
           await reminderDoc.ref.update({
             voiceCallStatus:   "called",
-            voiceCallAttemptAt: admin.firestore.FieldValue.serverTimestamp(),
+            voiceCallAttemptAt: FieldValue.serverTimestamp(),
             voiceCallSid:      call.sid,
           });
 
           if (reminderData.eventId) {
             await db.collection("events").doc(reminderData.eventId).update({
               reminderStatus: "call_triggered",
-              voiceCallAttemptAt: admin.firestore.FieldValue.serverTimestamp(),
+              voiceCallAttemptAt: FieldValue.serverTimestamp(),
             }).catch(() => {});
           }
         } catch (callError) {
-          logger.error(`Voice call failed for ${reminderDoc.id}:`, callError);
+          const sanitized = sanitizeTwilioError(callError, [
+            process.env.TWILIO_ACCOUNT_SID,
+            process.env.TWILIO_AUTH_TOKEN,
+          ]);
+          logger.error("Voice call failed", {
+            event: "twilio_call_failed",
+            reminderId: reminderDoc.id,
+            ...sanitized.logContext,
+          });
           await reminderDoc.ref.update({
             voiceCallStatus:   "failed",
-            voiceCallError:    callError.message,
-            voiceCallAttemptAt: admin.firestore.FieldValue.serverTimestamp(),
+            voiceCallError:    sanitized.clientMessage,
+            voiceCallErrorCode: sanitized.code,
+            voiceCallAttemptAt: FieldValue.serverTimestamp(),
           });
           if (reminderData.eventId) {
             await db.collection("events").doc(reminderData.eventId).update({
@@ -532,4 +562,60 @@ exports.checkAndSendVoiceCalls = onSchedule(
       throw error;
     }
   }
+);
+
+// ============================================================
+// CALLABLE FUNCTIONS: Per-user WhatsApp Configuration (Stage A3.3.1)
+// Stores custom Green API credentials strictly in server-only userSecrets/{uid}.
+// NOTE: enforceAppCheck is intentionally NOT enabled yet because Firebase App Check
+// is not configured in the EventFlow frontend (enabling it now would block all clients).
+// Enable enforceAppCheck: true after App Check is rolled out to the web app.
+// ============================================================
+exports.setWhatsAppConfig = onCall(
+  { region: "asia-south1" },
+  createSetWhatsAppConfigHandler({
+    db,
+    serverTimestamp: () => FieldValue.serverTimestamp(),
+    logger,
+    HttpsErrorImpl: HttpsError,
+  })
+);
+
+exports.getWhatsAppConfigStatus = onCall(
+  { region: "asia-south1" },
+  createGetWhatsAppConfigStatusHandler({
+    db,
+    logger,
+    HttpsErrorImpl: HttpsError,
+  })
+);
+
+exports.clearWhatsAppConfig = onCall(
+  { region: "asia-south1" },
+  createClearWhatsAppConfigHandler({
+    db,
+    logger,
+    HttpsErrorImpl: HttpsError,
+  })
+);
+
+// ============================================================
+// HTTP FUNCTION: OAuth 2.1 & Agent API Foundation (Stage A5.2.3)
+// Direct HTTPS Cloud Functions v2 endpoint in asia-south1 (no Vercel proxy).
+// Routes:
+//   POST /agent/oauth/approve
+//   POST /agent/oauth/token
+//   POST /agent/oauth/revoke
+//   GET  /agent/v1/me
+// Intended URL pattern:
+//   https://asia-south1-<project-id>.cloudfunctions.net/agentApi/agent/...
+// ============================================================
+exports.agentApi = onRequest(
+  { region: "asia-south1" },
+  createAgentApiHandler({
+    adminAuth,
+    db,
+    allowedOrigin: () => process.env.EVENTFLOW_WEB_ORIGIN,
+    logger,
+  })
 );

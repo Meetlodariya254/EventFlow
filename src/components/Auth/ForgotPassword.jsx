@@ -1,50 +1,37 @@
 import { useState } from 'react';
-import { Link, useNavigate } from 'react-router';
+import { Link } from 'react-router';
 import { useAuth } from '../../contexts/AuthContext';
 import { toast } from 'react-toastify';
 import { Mail, Loader2, KeyRound, CheckCircle2, ArrowLeft, Send } from 'lucide-react';
+import { validateResetEmail } from '../../utils/passwordReset';
 
 export default function ForgotPassword() {
   const [email, setEmail] = useState('');
   const [loading, setLoading] = useState(false);
   const [emailSent, setEmailSent] = useState(false);
-  const [previewUrl, setPreviewUrl] = useState(null);
+  const [sentToEmail, setSentToEmail] = useState('');
   const [error, setError] = useState('');
 
   const { sendPasswordResetLink } = useAuth();
-  const navigate = useNavigate();
 
   async function handleSubmit(e) {
     e.preventDefault();
     setError('');
 
-    if (!email.trim() || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
-      setError('Please enter a valid registered email address');
+    const validation = validateResetEmail(email);
+    if (!validation.valid) {
+      setError(validation.error);
       return;
     }
 
     setLoading(true);
     try {
-      const { token, shortCode } = await sendPasswordResetLink(email.trim());
-      const resetUrl = `${window.location.origin}/reset-password?token=${token}&email=${encodeURIComponent(email.trim())}`;
-
-      // Dispatch actual real verification email over SMTP API
-      const res = await fetch('/api/send-reset-email', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ to: email.trim(), resetUrl, shortCode }),
-      });
-      const data = await res.json();
-
-      if (data?.previewUrl) {
-        toast.info('Test verification email generated!');
-        navigate(`/reset-password?email=${encodeURIComponent(email.trim())}&preview=${encodeURIComponent(data.previewUrl)}`);
-      } else {
-        toast.success('6-Digit Verification Code sent to your email!');
-        navigate(`/reset-password?email=${encodeURIComponent(email.trim())}`);
-      }
+      const result = await sendPasswordResetLink(validation.email);
+      setSentToEmail(result.email || validation.email);
+      setEmailSent(true);
+      toast.success('If an account exists, a password reset link has been sent.');
     } catch (err) {
-      setError(err.message || 'No account found with this email.');
+      setError(err.message || 'Unable to send password reset email right now. Please try again.');
     } finally {
       setLoading(false);
     }
@@ -63,7 +50,7 @@ export default function ForgotPassword() {
           </h1>
           <p className="font-body text-sm text-gray-500 dark:text-gray-400 mt-1">
             {emailSent
-              ? `We sent a verification link to ${email}`
+              ? `If an account exists for ${sentToEmail || email}, we sent a reset link`
               : 'Enter your registered email to receive a password reset link'}
           </p>
         </div>
@@ -101,7 +88,7 @@ export default function ForgotPassword() {
               {loading ? (
                 <>
                   <Loader2 className="w-5 h-5 animate-spin" />
-                  Sending Verification Email…
+                  Sending Reset Link…
                 </>
               ) : (
                 <>
@@ -114,50 +101,22 @@ export default function ForgotPassword() {
         ) : (
           /* State B: Email Sent Confirmation */
           <div className="space-y-5 text-center">
-            {previewUrl ? (
-              <div className="p-4 rounded-xl bg-amber-500/10 border border-amber-500/30 text-xs text-amber-700 dark:text-amber-300 text-left space-y-3 shadow-sm">
-                <div className="font-bold text-sm text-amber-800 dark:text-amber-200 flex items-center gap-1.5">
-                  <span>⚠️ Dev Mode Intercept (No .env SMTP)</span>
-                </div>
-                <p className="leading-relaxed opacity-95">
-                  Because Gmail SMTP credentials haven&apos;t been added to your <code>.env</code> file yet, internet mail servers block unauthenticated delivery. Nodemailer safely intercepted your email into Ethereal Test Server!
-                </p>
-                <a
-                  href={previewUrl}
-                  target="_blank"
-                  rel="noreferrer"
-                  className="block w-full text-center bg-amber-500 hover:bg-amber-600 text-white font-bold py-3 px-4 rounded-xl transition-all shadow-md"
-                  style={{ textDecoration: 'none', color: 'white' }}
-                >
-                  🔗 Open Ethereal Verification Email
-                </a>
-              </div>
-            ) : (
-              <div className="p-4 rounded-xl bg-indigo-500/10 border border-indigo-500/20 text-xs text-indigo-600 dark:text-indigo-300 font-medium leading-relaxed">
-                An actual verification email has been delivered to <b>{email}</b>.
-                <br /><br />
-                Please check your email inbox (and spam folder) to securely verify your device and choose your new password.
-              </div>
-            )}
-
-            <div className="pt-1">
-              <Link
-                to="/reset-password"
-                className="inline-block text-xs text-indigo-500 dark:text-indigo-400 font-bold hover:underline"
-              >
-                🔢 Have a 6-digit Reset Code? Enter it here
-              </Link>
+            <div className="p-4 rounded-xl bg-indigo-500/10 border border-indigo-500/20 text-xs text-indigo-600 dark:text-indigo-300 font-medium leading-relaxed">
+              If an account exists for <b>{sentToEmail || email}</b>, a secure password reset link has been sent.
+              <br /><br />
+              Please check your email inbox (and spam folder) and click the reset link to choose your new password.
             </div>
 
             <button
               type="button"
               onClick={() => {
                 setEmailSent(false);
-                setPreviewUrl(null);
+                setSentToEmail('');
+                setError('');
               }}
               className="btn-secondary w-full text-xs font-semibold py-3"
             >
-              Resend Verification Email
+              Send Another Reset Link
             </button>
           </div>
         )}
