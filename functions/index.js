@@ -6,7 +6,10 @@ const { initializeApp, getApps, getApp } = require("firebase-admin/app");
 const { getFirestore, FieldValue } = require("firebase-admin/firestore");
 const { getAuth } = require("firebase-admin/auth");
 const { createAgentApiHandler } = require("./agentApi");
-const { buildVoiceReminderTwiml } = require("./twiml");
+const {
+  reconcileExpiredVoiceCallClaims,
+  processVoiceFallbackReminder,
+} = require("./voiceCallDispatch");
 const {
   buildSentReminderUpdate,
   resolveStatusCheckCredentials,
@@ -21,13 +24,13 @@ const {
   redactSensitiveText,
   maskPhoneForLog,
   sanitizeGreenApiError,
-  sanitizeTwilioError,
 } = require("./redaction");
 const {
   createSetWhatsAppConfigHandler,
   createGetWhatsAppConfigStatusHandler,
   createClearWhatsAppConfigHandler,
 } = require("./whatsappConfig");
+const { createAcknowledgeReminderHandler } = require("./reminderAcknowledgement");
 
 const app = getApps().length ? getApp() : initializeApp();
 const db = getFirestore(app);
@@ -409,153 +412,67 @@ exports.checkAndSendVoiceCalls = onSchedule(
   },
   async () => {
     try {
-      const now           = new Date();
-      const twoMinutesAgo = new Date(now.getTime() - 2 * 60 * 1000);
+      await reconcileExpiredVoiceCallClaims({
+        db,
+        nowMs: Date.now(),
+        serverTimestamp: () => FieldValue.serverTimestamp(),
+        logger,
+      });
 
       const remindersSnapshot = await db
         .collection("reminders")
-        .where("whatsappStatus",   "in", ["sent", "failed"])
-        .where("voiceCallStatus",  "==", "pending")
+        .where("whatsappStatus", "in", ["sent", "failed"])
+        .where("voiceCallStatus", "==", "pending")
         .get();
 
       for (const reminderDoc of remindersSnapshot.docs) {
-        const reminderData  = reminderDoc.data();
-        const refTime = reminderData.whatsappSentAt?.toDate?.() || reminderData.createdAt?.toDate?.() || new Date(0);
-
-        // Wait 2 minutes after WhatsApp attempt or creation
-        if (refTime > twoMinutesAgo) continue;
-
-        // User already read the WhatsApp or saw on website — skip call ✅
-        if (reminderData.whatsappReadStatus === "read" || reminderData.seenOnWebsite || reminderData.voiceCallStatus === "skipped") {
-          await reminderDoc.ref.update({ voiceCallStatus: "skipped", whatsappReadStatus: "read" });
-          if (reminderData.eventId) {
-            await db.collection("events").doc(reminderData.eventId).update({
-              reminderStatus: "whatsapp_read",
-            }).catch(() => {});
-          }
-          logger.info(`WhatsApp read or seen on website → skipping call for reminder ${reminderDoc.id}`);
-          continue;
-        }
-
-        // Live check directly via Green API getMessage using the originally recorded dispatch identity
-        if (reminderData.whatsappMessageId && reminderData.mobileNumber) {
-          const credResolution = await resolveStatusCheckCredentials({
-            reminderData,
-            env: process.env,
-            getUserSecret: getUserSecretDoc,
-            getUserData: getLegacyUserDoc,
-          });
-
-          if (!credResolution.ok) {
-            logger.warn(
-              `Skipping live WhatsApp status check for ${reminderDoc.id}: ${credResolution.reason}`
-            );
-          } else {
+        const reminderData = reminderDoc.data();
+        await processVoiceFallbackReminder({
+          db,
+          reminderId: reminderDoc.id,
+          reminderSnapshotData: reminderData,
+          serverTimestamp: () => FieldValue.serverTimestamp(),
+          logger,
+          getTwilioConfig: () => ({
+            accountSid: process.env.TWILIO_ACCOUNT_SID,
+            authToken: process.env.TWILIO_AUTH_TOKEN,
+            twilioPhone: process.env.TWILIO_PHONE_NUMBER,
+          }),
+          checkLiveStatus: async (id, data) => {
+            const credResolution = await resolveStatusCheckCredentials({
+              reminderData: data,
+              env: process.env,
+              getUserSecret: getUserSecretDoc,
+              getUserData: getLegacyUserDoc,
+            });
+            if (!credResolution.ok) {
+              logger.warn(
+                `Skipping live WhatsApp status check for ${id}: ${credResolution.reason}`
+              );
+              return null;
+            }
             if (credResolution.legacyFallback) {
               logger.warn(
-                `Using legacy credential resolution for reminder ${reminderDoc.id} (missing whatsappInstanceId)`
+                `Using legacy credential resolution for reminder ${id} (missing whatsappInstanceId)`
               );
             }
-
-            let phone = reminderData.mobileNumber.replace(/[^\d]/g, "");
+            let phone = data.mobileNumber.replace(/[^\d]/g, "");
             if (phone.length === 10) phone = "91" + phone;
             const chatId = `${phone}@c.us`;
-
             const liveStatus = await checkGreenApiMessageStatus({
               instanceId: credResolution.instanceId,
               apiToken: credResolution.apiToken,
               chatId,
-              messageId: reminderData.whatsappMessageId,
+              messageId: data.whatsappMessageId,
             });
-
-            logger.info(`Live WhatsApp status check for ${reminderDoc.id}: ${liveStatus}`);
-
-            if (liveStatus === "read") {
-              await reminderDoc.ref.update({ voiceCallStatus: "skipped", whatsappReadStatus: "read" });
-              if (reminderData.eventId) {
-                await db.collection("events").doc(reminderData.eventId).update({
-                  reminderStatus: "whatsapp_read",
-                }).catch(() => {});
-              }
-              logger.info(`Live status is READ → skipping voice call for reminder ${reminderDoc.id}`);
-              continue;
-            }
-          }
-        }
-
-        // Not read after 2 min → make a Twilio voice call 📞
-        try {
-          const accountSid = process.env.TWILIO_ACCOUNT_SID;
-          const authToken  = process.env.TWILIO_AUTH_TOKEN;
-          const twilioPhone = process.env.TWILIO_PHONE_NUMBER;
-
-          if (!accountSid || !authToken || !twilioPhone) {
-            logger.warn("Twilio credentials not configured");
-            continue;
-          }
-
-          const twilio = require("twilio")(accountSid, authToken);
-
-          let phone = (reminderData.mobileNumber || "").replace(/[^\d]/g, "");
-          if (phone.length === 10) phone = "91" + phone;
-          const toPhone = "+" + phone;
-
-          const twiml = buildVoiceReminderTwiml({
-            personName: reminderData.personName,
-            eventTitle: reminderData.eventTitle,
-            eventTime: reminderData.eventTime,
-            eventDescription: reminderData.eventDescription,
-            eventNotes: reminderData.eventNotes,
-            scheduleNoun: "schedule",
-          });
-
-          const call = await twilio.calls.create({
-            from:  twilioPhone,
-            to:    toPhone,
-            twiml,
-          });
-
-          logger.info("Voice call initiated", {
-            event: "twilio_call_initiated",
-            reminderId: reminderDoc.id,
-            recipient: maskPhoneForLog(toPhone),
-            callSid: call.sid,
-          });
-
-          await reminderDoc.ref.update({
-            voiceCallStatus:   "called",
-            voiceCallAttemptAt: FieldValue.serverTimestamp(),
-            voiceCallSid:      call.sid,
-          });
-
-          if (reminderData.eventId) {
-            await db.collection("events").doc(reminderData.eventId).update({
-              reminderStatus: "call_triggered",
-              voiceCallAttemptAt: FieldValue.serverTimestamp(),
-            }).catch(() => {});
-          }
-        } catch (callError) {
-          const sanitized = sanitizeTwilioError(callError, [
-            process.env.TWILIO_ACCOUNT_SID,
-            process.env.TWILIO_AUTH_TOKEN,
-          ]);
-          logger.error("Voice call failed", {
-            event: "twilio_call_failed",
-            reminderId: reminderDoc.id,
-            ...sanitized.logContext,
-          });
-          await reminderDoc.ref.update({
-            voiceCallStatus:   "failed",
-            voiceCallError:    sanitized.clientMessage,
-            voiceCallErrorCode: sanitized.code,
-            voiceCallAttemptAt: FieldValue.serverTimestamp(),
-          });
-          if (reminderData.eventId) {
-            await db.collection("events").doc(reminderData.eventId).update({
-              reminderStatus: "call_failed",
-            }).catch(() => {});
-          }
-        }
+            logger.info(`Live WhatsApp status check for ${id}: ${liveStatus}`);
+            return liveStatus;
+          },
+          createTwilioCall: async ({ accountSid, authToken, from, to, twiml }) => {
+            const twilio = require("twilio")(accountSid, authToken);
+            return twilio.calls.create({ from, to, twiml });
+          },
+        });
       }
     } catch (error) {
       logger.error("Error in checkAndSendVoiceCalls:", error);
@@ -594,6 +511,21 @@ exports.clearWhatsAppConfig = onCall(
   { region: "asia-south1" },
   createClearWhatsAppConfigHandler({
     db,
+    logger,
+    HttpsErrorImpl: HttpsError,
+  })
+);
+
+// ============================================================
+// CALLABLE FUNCTION: Secure Reminder Acknowledgement (Stage A5.2.8.1)
+// Atomically verifies ownership of reminder (and parent Event when present)
+// and skips only pending Twilio voice calls; preserves non-cancellable states.
+// ============================================================
+exports.acknowledgeReminder = onCall(
+  { region: "asia-south1" },
+  createAcknowledgeReminderHandler({
+    db,
+    serverTimestamp: () => FieldValue.serverTimestamp(),
     logger,
     HttpsErrorImpl: HttpsError,
   })

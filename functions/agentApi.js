@@ -352,8 +352,13 @@ function serializeEvent(id, data = {}) {
 
 // Explicit Reminder allowlist: excludes mobileNumber, whatsappInstanceId,
 // whatsappDispatchMode, whatsappMessageId, whatsappError/Code, voiceCallSid,
-// voiceCallError/Code, seenOnWebsite, and any credentials or raw provider payloads.
+// voiceCallError/Code, seenOnWebsite, internal dispatch/claim states (`calling`,
+// `dispatch_unknown` -> exposed as `unknown`), and any credentials/payloads.
 function serializeReminder(id, data = {}) {
+  const rawVoiceStatus = typeof data.voiceCallStatus === "string" ? data.voiceCallStatus : "pending";
+  const publicVoiceStatus = ALLOWED_VOICE_CALL_STATUS_FILTERS.has(rawVoiceStatus)
+    ? rawVoiceStatus
+    : "unknown";
   return {
     id,
     eventId: typeof data.eventId === "string" ? data.eventId : null,
@@ -364,7 +369,7 @@ function serializeReminder(id, data = {}) {
     whatsappReadStatus: typeof data.whatsappReadStatus === "string" ? data.whatsappReadStatus : "unknown",
     whatsappSentAt: toIsoOrNull(data.whatsappSentAt),
     whatsappStatusUpdatedAt: toIsoOrNull(data.whatsappStatusUpdatedAt),
-    voiceCallStatus: typeof data.voiceCallStatus === "string" ? data.voiceCallStatus : "pending",
+    voiceCallStatus: publicVoiceStatus,
     voiceCallAttemptAt: toIsoOrNull(data.voiceCallAttemptAt),
     createdAt: toIsoOrNull(data.createdAt),
   };

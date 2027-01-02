@@ -11,7 +11,10 @@ import {
   serverTimestamp,
   Timestamp,
 } from 'firebase/firestore';
-import { db } from './config';
+import { httpsCallable } from 'firebase/functions';
+import { db, functions } from './config';
+
+const acknowledgeReminderCallable = httpsCallable(functions, 'acknowledgeReminder');
 
 // =================== EVENTS ===================
 
@@ -160,19 +163,9 @@ export const startMockReminderWorker = () => {
   return () => {};
 };
 
-// Acknowledge reminder on the website (stops pending voice call immediately)
-export const acknowledgeReminder = async (reminderId, eventId) => {
-  if (reminderId) {
-    await updateDoc(doc(db, "reminders", reminderId), {
-      whatsappReadStatus: "read",
-      voiceCallStatus: "skipped",
-      seenOnWebsite: true,
-      whatsappStatusUpdatedAt: new Date().toISOString(),
-    }).catch(() => {});
-  }
-  if (eventId) {
-    await updateDoc(doc(db, "events", eventId), {
-      reminderStatus: "whatsapp_read",
-    }).catch(() => {});
-  }
+// Acknowledge reminder on the website via authenticated Cloud Function callable.
+// Server verifies ownership and atomically cancels only pending voice calls.
+export const acknowledgeReminder = async (reminderId) => {
+  const result = await acknowledgeReminderCallable({ reminderId });
+  return result.data;
 };

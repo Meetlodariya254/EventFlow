@@ -1604,4 +1604,32 @@ test("reminders & event reminders: enforces scope, filters, cross-tenant safety,
   assert.deepEqual(remAfter, remBefore);
 
   assertNoSensitiveValuesInLogs(ctx.logger, [aliceBoth, bobBoth, "9876543210", "1101234567", "MSG_PROVIDER_123", "CA0123456789abcdef0123456789abcdef"]);
+
+  // Verify internal claim/dispatch states stay hidden from Agent API serializers
+  const { serializeReminder } = require("../agentApi");
+  const serializedCalling = serializeReminder("rem_int_1", {
+    voiceCallStatus: "calling",
+    claimToken: "secret_claim_token_xyz",
+    leaseExpiresAt: new Date(BASE_TIME_MS),
+    reconciliationCallSid: "CA_SECRET_RECON_SID",
+    lateOutcome: "called",
+    reconciliationRecordedAt: new Date(BASE_TIME_MS),
+    reconciliationCallSidReason: "lease_expired",
+  });
+  assert.equal(serializedCalling.voiceCallStatus, "unknown");
+  for (const forbidden of [
+    "secret_claim_token_xyz",
+    "leaseExpiresAt",
+    "reconciliationCallSid",
+    "CA_SECRET_RECON_SID",
+    "lateOutcome",
+    "reconciliationRecordedAt",
+    "reconciliationCallSidReason",
+  ]) {
+    assert.equal(JSON.stringify(serializedCalling).includes(forbidden), false);
+  }
+  const serializedUnknown = serializeReminder("rem_int_2", {
+    voiceCallStatus: "dispatch_unknown",
+  });
+  assert.equal(serializedUnknown.voiceCallStatus, "unknown");
 });

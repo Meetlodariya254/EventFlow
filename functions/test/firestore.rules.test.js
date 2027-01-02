@@ -594,6 +594,7 @@ test("OAuth server-only collections: all client CRUD denied for owner, other use
     "agentAccessTokens/fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210",
     "oauthRateLimits/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
     "agentAuditLogs/audit1",
+    "voiceCallClaims/rem_claim_1",
   ];
 
   for (const docPath of oauthPaths) {

@@ -1,13 +1,15 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { useAuth } from '../../contexts/AuthContext';
-import { subscribeToUserReminders } from '../../firebase/firestore';
-import { acknowledgeReminder } from '../../firebase/firestore';
-import { Bell, CheckCircle2 } from 'lucide-react';
+import { subscribeToUserReminders, acknowledgeReminder } from '../../firebase/firestore';
+import { runAcknowledgeReminderAction } from '../../utils/reminderAcknowledgement';
+import { Bell, CheckCircle2, Loader2 } from 'lucide-react';
 import { toast } from 'react-toastify';
 
 export default function ActiveReminderBanner() {
   const { user } = useAuth();
   const [pendingReminders, setPendingReminders] = useState([]);
+  const [acknowledgingId, setAcknowledgingId] = useState(null);
+  const inFlightRef = useRef(false);
 
   useEffect(() => {
     if (!user?.uid) return;
@@ -30,13 +32,24 @@ export default function ActiveReminderBanner() {
   if (!pendingReminders.length) return null;
 
   const handleAcknowledge = async (reminder) => {
-    try {
-      await acknowledgeReminder(reminder.id, reminder.eventId);
-      toast.success('Marked as seen! Automated voice call cancelled.');
-    } catch (err) {
-      console.error('Failed to acknowledge reminder:', err);
-    }
+    await runAcknowledgeReminderAction({
+      reminderId: reminder?.id,
+      isInFlight: () => inFlightRef.current,
+      setInFlight: (id) => {
+        inFlightRef.current = Boolean(id);
+        setAcknowledgingId(id);
+      },
+      invokeCallable: acknowledgeReminder,
+      notify: (type, message) => {
+        if (type === 'success') toast.success(message);
+        else if (type === 'warning') toast.warning(message);
+        else if (type === 'info') toast.info(message);
+        else toast.error(message);
+      },
+    });
   };
+
+  const isProcessing = Boolean(acknowledgingId);
 
   return (
     <div className="fixed top-4 left-1/2 -translate-x-1/2 z-50 w-full max-w-xl px-4 animate-bounce-short">
@@ -56,11 +69,22 @@ export default function ActiveReminderBanner() {
         </div>
 
         <button
+          type="button"
           onClick={() => handleAcknowledge(pendingReminders[0])}
-          className="btn-primary bg-emerald-500 hover:bg-emerald-600 text-white text-xs sm:text-sm px-4 py-2.5 rounded-xl font-medium flex items-center gap-2 shrink-0 shadow-lg shadow-emerald-500/20 transition-all active:scale-95 min-h-[44px]"
+          disabled={isProcessing}
+          className="btn-primary bg-emerald-500 hover:bg-emerald-600 disabled:opacity-60 disabled:cursor-not-allowed text-white text-xs sm:text-sm px-4 py-2.5 rounded-xl font-medium flex items-center gap-2 shrink-0 shadow-lg shadow-emerald-500/20 transition-all active:scale-95 min-h-[44px]"
         >
-          <CheckCircle2 className="w-4 h-4" />
-          <span>I&apos;ve Seen It (Cancel Call)</span>
+          {isProcessing ? (
+            <>
+              <Loader2 className="w-4 h-4 animate-spin" />
+              <span>Processing...</span>
+            </>
+          ) : (
+            <>
+              <CheckCircle2 className="w-4 h-4" />
+              <span>I&apos;ve Seen It (Cancel Call)</span>
+            </>
+          )}
         </button>
       </div>
     </div>

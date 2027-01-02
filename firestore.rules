@@ -147,6 +147,11 @@ service cloud.firestore {
       allow write: if false;
     }
 
+    // ── Server-only voice-call dispatch claims (Admin SDK only) ───
+    match /voiceCallClaims/{reminderId} {
+      allow read, write: if false;
+    }
+
     // ── Server-only OAuth 2.1 / Agent API collections (Admin SDK only) ──
     match /oauthClients/{clientId} {
       allow read, write: if false;
