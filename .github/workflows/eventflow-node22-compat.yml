@@ -2,8 +2,9 @@
 #
 # Runtime separation (mandatory):
 # - Job A (`node22-functions`): verifies Cloud Functions v2, firebase-admin v14,
-#   OAuth core, Agent API (demo-eventflow Firestore Emulator), and Functions
-#   regression suites strictly under Node.js 22.
+#   OAuth core, Functions Firestore Emulator suites (Agent API, reminder
+#   acknowledgement, voice dispatch on demo-eventflow), and Functions regression
+#   suites strictly under Node.js 22.
 # - Job B (`node24-rules-frontend`): verifies @firebase/rules-unit-testing@6.0.0
 #   (which requires Node.js >=24.12.0 alongside firebase@13.1.0), frontend helpers,
 #   ESLint, and Vite production build strictly under Node.js 24.
@@ -73,7 +74,7 @@ jobs:
           firebase --version
           node -e "const major = Number(process.versions.node.split('.')[0]); if (major !== 22) process.exit(1);"
 
-      - name: Verify complete Functions module load and 8 exports (Admin SDK v14)
+      - name: Verify complete Functions module load and 9 exports (Admin SDK v14)
         shell: bash
         run: |
           set -euo pipefail
@@ -92,6 +93,7 @@ jobs:
               'setWhatsAppConfig',
               'getWhatsAppConfigStatus',
               'clearWhatsAppConfig',
+              'acknowledgeReminder',
               'agentApi',
             ];
             const actual = Object.keys(fn).sort();
@@ -127,11 +129,11 @@ jobs:
           set -euo pipefail
           node --test functions/test/oauth.test.js | tee /tmp/oauth-test.log
 
-      - name: Run Agent API Firestore Emulator tests (demo-eventflow, Node.js 22)
+      - name: Run Functions Firestore Emulator tests (demo-eventflow, Node.js 22)
         shell: bash
         run: |
           set -euo pipefail
-          firebase --config firebase.json emulators:exec --only firestore --project demo-eventflow "node -e \"const major = Number(process.versions.node.split('.')[0]); console.log('Inner emulator test runtime:', process.version); if (major !== 22) { console.error('Expected Node.js 22 inside emulator'); process.exit(1); }\" && node --test functions/test/agentApi.test.js" | tee /tmp/agent-api-test.log
+          firebase --config firebase.json emulators:exec --only firestore --project demo-eventflow "node -e \"const major = Number(process.versions.node.split('.')[0]); console.log('Inner emulator test runtime:', process.version); if (major !== 22) { console.error('Expected Node.js 22 inside emulator'); process.exit(1); }\" && node --test --test-concurrency=1 functions/test/voiceCallDispatch.test.js functions/test/reminderAcknowledgement.test.js functions/test/agentApi.test.js" | tee /tmp/functions-emulator-test.log
 
       - name: Run existing Functions regression tests (Node.js 22)
         shell: bash
@@ -152,9 +154,9 @@ jobs:
             echo "- Runtime: \`${NODE_VER}\`"
             echo "- firebase-admin: \`${ADMIN_VER}\`"
             echo "- firebase-functions: \`${FUNCS_VER}\`"
-            echo "- Module load & exports: **8/8 verified** (\`asia-south1\`, single \`[DEFAULT]\` app)"
+            echo "- Module load & exports: **9/9 verified** (\`asia-south1\`, single \`[DEFAULT]\` app)"
             echo "- OAuth core: $( (grep -E '^[ℹ#] (tests|pass|fail)' /tmp/oauth-test.log || true) | tr '\n' ' ' )"
-            echo "- Agent API Emulator (\`demo-eventflow\`): $( (grep -E '^[ℹ#] (tests|pass|fail)' /tmp/agent-api-test.log || true) | tr '\n' ' ' )"
+            echo "- Functions Emulator (\`demo-eventflow\`, serial): $( (grep -E '^[ℹ#] (tests|pass|fail)' /tmp/functions-emulator-test.log || true) | tr '\n' ' ' )"
             echo "- Functions regression: $( (grep -E '^[ℹ#] (tests|pass|fail)' /tmp/functions-regression.log || true) | tr '\n' ' ' )"
           } >> "${GITHUB_STEP_SUMMARY}"
 
@@ -220,6 +222,12 @@ jobs:
           set -euo pipefail
           node --test src/utils/passwordReset.test.js | tee /tmp/password-reset-test.log
 
+      - name: Run reminder acknowledgement helper tests (Node.js 24)
+        shell: bash
+        run: |
+          set -euo pipefail
+          node --test src/utils/reminderAcknowledgement.test.js | tee /tmp/reminder-ack-helper-test.log
+
       - name: Run ESLint
         shell: bash
         run: npm run lint
@@ -239,5 +247,6 @@ jobs:
             echo "- Firestore Rules Emulator (\`demo-eventflow\`): $( (grep -E '^[ℹ#] (tests|pass|fail)' /tmp/rules-test.log || true) | tr '\n' ' ' )"
             echo "- Frontend OAuth helper: $( (grep -E '^[ℹ#] (tests|pass|fail)' /tmp/frontend-oauth-test.log || true) | tr '\n' ' ' )"
             echo "- Password reset helper: $( (grep -E '^[ℹ#] (tests|pass|fail)' /tmp/password-reset-test.log || true) | tr '\n' ' ' )"
+            echo "- Reminder acknowledgement helper: $( (grep -E '^[ℹ#] (tests|pass|fail)' /tmp/reminder-ack-helper-test.log || true) | tr '\n' ' ' )"
             echo "- ESLint & Vite build: **PASS**"
           } >> "${GITHUB_STEP_SUMMARY}"
